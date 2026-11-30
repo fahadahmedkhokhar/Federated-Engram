@@ -1,0 +1,18 @@
+# Local environments and Python build artifacts
+.env
+.env.*
+!.env.example
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+.ipynb_checkpoints/
+
+# Local data, checkpoints and generated reports
+/ADNI/
+/data/
+/artifacts/
+/reports/
