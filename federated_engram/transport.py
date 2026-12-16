@@ -70,7 +70,8 @@ class UpdateGate:
     def clipping_range(self, slots: int) -> float:
         return max(self.row_clip, 1.0) + 8 * self._sigma(slots)
 
-    def merge(self, previous: np.ndarray, contribution: np.ndarray) -> np.ndarray:
+    def mean_step(self, previous: np.ndarray, contribution: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Rows with enough aggregate weight, and their clipped sample-weighted mean deltas."""
         if contribution.shape != (*previous.shape[:-1], previous.shape[-1] + 1):
             raise ValueError("Invalid aggregate shape")
         if not np.isfinite(contribution).all():
@@ -81,8 +82,59 @@ class UpdateGate:
         step = contribution[..., :-1][updated] / weights[updated, None]
         norms = np.linalg.norm(step, axis=-1, keepdims=True)
         step *= self.row_clip / np.maximum(norms, self.row_clip)
+        return updated, step
+
+    def merge(self, previous: np.ndarray, contribution: np.ndarray) -> np.ndarray:
+        updated, step = self.mean_step(previous, contribution)
         merged = previous.copy()
         merged[updated] += step
+        return merged
+
+
+AGGREGATIONS = ("fedavg", "fedadam", "fedyogi")
+
+
+class ServerOptimizer:
+    """Apply the securely aggregated row update to the shared table.
+
+    fedavg adds the sample-weighted mean delta. fedadam and fedyogi (Reddi et al., 2021,
+    Adaptive Federated Optimization) treat that mean delta as a pseudo-gradient with per-row
+    server moments. Only rows that received an update change, including their moments, so
+    rarely addressed rows are not decayed by rounds in which no client used them. All three
+    need only the aggregate sum, so they remain compatible with SecAgg+.
+    """
+
+    def __init__(self, gate: UpdateGate, method: str, shape: tuple[int, ...], *, lr: float = 0.01,
+                 beta1: float = 0.9, beta2: float = 0.99, tau: float = 1e-3):
+        if method not in AGGREGATIONS:
+            raise ValueError(f"Unknown aggregation {method!r}; choose from {AGGREGATIONS}")
+        if not (lr > 0 and 0 <= beta1 < 1 and 0 <= beta2 < 1 and tau > 0):
+            raise ValueError("Invalid server optimizer settings")
+        self.gate, self.method = gate, method
+        self.lr, self.beta1, self.beta2, self.tau = lr, beta1, beta2, tau
+        self.first = np.zeros(shape, dtype=np.float64)
+        self.second = np.full(shape, tau**2, dtype=np.float64)
+
+    @classmethod
+    def from_run(cls, values, gate: UpdateGate, shape: tuple[int, ...]) -> "ServerOptimizer":
+        return cls(gate, values.get("aggregation", "fedavg"), shape,
+                   lr=values.get("server-lr", 0.01), beta1=values.get("server-beta1", 0.9),
+                   beta2=values.get("server-beta2", 0.99), tau=values.get("server-tau", 1e-3))
+
+    def merge(self, previous: np.ndarray, contribution: np.ndarray) -> np.ndarray:
+        if self.method == "fedavg":
+            return self.gate.merge(previous, contribution)
+        updated, step = self.gate.mean_step(previous, contribution)
+        first = self.beta1 * self.first[updated] + (1 - self.beta1) * step
+        square = step**2
+        second = self.second[updated]
+        if self.method == "fedadam":
+            second = self.beta2 * second + (1 - self.beta2) * square
+        else:
+            second = second - (1 - self.beta2) * square * np.sign(second - square)
+        self.first[updated], self.second[updated] = first, second
+        merged = previous.copy()
+        merged[updated] += (self.lr * first / (np.sqrt(second) + self.tau)).astype(previous.dtype)
         return merged
 
 

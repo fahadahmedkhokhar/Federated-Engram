@@ -1,4 +1,4 @@
-"""Tokenize the approved ADNI chat schema without exposing assistant targets."""
+"""Tokenize clinical chat records and score a fixed set of category completions."""
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -6,6 +6,8 @@ from pathlib import Path
 import numpy as np
 import torch
 from torch.nn import functional as F
+
+from ..model import special_ids
 
 CLIENTS = ("hospital", "research_center", "edge_device")
 LABELS = ("Not elevated", "Elevated")
@@ -17,28 +19,47 @@ class Example:
     label: int
 
 
-def load_examples(model, path: Path) -> list[Example]:
+def load_examples(model, path: Path, labels: tuple[str, ...] = LABELS) -> list[Example]:
     examples = []
-    completion_length = max(map(len, completions(model)))
+    completion_length = max(map(len, completions(model, labels)))
     with path.open() as stream:
         for line in stream:
             system, user, assistant = json.loads(line)["messages"]
             if [m["role"] for m in (system, user, assistant)] != ["system", "user", "assistant"]:
-                raise ValueError(f"Invalid ADNI message roles in {path}")
+                raise ValueError(f"Invalid message roles in {path}")
             prompt = model.tokenizer.apply_chat_template(
                 [system, user], tokenize=True, add_generation_prompt=True, enable_thinking=False,
                 return_dict=False,
             )
-            label = LABELS.index(assistant["content"])
+            label = labels.index(assistant["content"])
             if len(prompt) + completion_length > model.config.max_length:
-                raise ValueError(f"ADNI prompt exceeds context in {path}")
+                raise ValueError(f"Prompt exceeds context in {path}")
             examples.append(Example(prompt, label))
     return examples
 
 
-def completions(model) -> list[list[int]]:
-    return [model.tokenizer.encode(label, add_special_tokens=False) + [model.tokenizer.eos_token_id]
-            for label in LABELS]
+def turn_end(model) -> int:
+    """The token that closes an assistant turn in the backbone's own chat template.
+
+    Qwen3 and Granite close turns with their end-of-sequence token, Phi-4 with <|end|>.
+    Falls back to the end-of-sequence token when the template shows no special token there.
+    """
+    cached = getattr(model, "_turn_end", None)
+    if cached is not None:
+        return cached
+    tokenizer, marker = model.tokenizer, "Zqxjv"
+    text = tokenizer.apply_chat_template(
+        [{"role": "user", "content": "a"}, {"role": "assistant", "content": marker}],
+        tokenize=False, enable_thinking=False)
+    following = tokenizer.encode(text.split(marker, 1)[1], add_special_tokens=False) if marker in text else []
+    token = following[0] if following and following[0] in special_ids(tokenizer) else tokenizer.eos_token_id
+    model._turn_end = token
+    return token
+
+
+def completions(model, labels: tuple[str, ...] = LABELS) -> list[list[int]]:
+    return [model.tokenizer.encode(label, add_special_tokens=False) + [turn_end(model)]
+            for label in labels]
 
 
 def score_sequences(model, examples: list[Example], targets: list[list[int]]):
@@ -61,8 +82,11 @@ def train_loss(model, examples: list[Example], targets: list[list[int]]):
 
 
 @torch.inference_mode()
-def predict(model, examples: list[Example], batch_size: int) -> tuple[np.ndarray, np.ndarray]:
-    targets = completions(model)
+def predict_proba(model, examples: list[Example], batch_size: int,
+                  labels: tuple[str, ...] = LABELS) -> tuple[np.ndarray, np.ndarray]:
+    """Normalize the teacher-forced likelihood of every allowed completion per prompt."""
+    targets = completions(model, labels)
+    count = len(targets)
     unique = {}
     for example in examples:
         unique.setdefault(tuple(example.prompt), example)
@@ -70,9 +94,17 @@ def predict(model, examples: list[Example], batch_size: int) -> tuple[np.ndarray
     output = {}
     for start in range(0, len(ordered), batch_size):
         batch = ordered[start:start + batch_size]
-        losses, rows, _ = score_sequences(model, batch * 2, [targets[0]] * len(batch) + [targets[1]] * len(batch))
-        scores = torch.zeros(2 * len(batch), device=model.device).scatter_add_(0, rows, -losses)
-        probabilities = scores.reshape(2, -1).softmax(0)[1].cpu().tolist()
+        losses, rows, _ = score_sequences(
+            model, batch * count, [target for target in targets for _ in batch])
+        scores = torch.zeros(count * len(batch), device=model.device).scatter_add_(0, rows, -losses)
+        probabilities = scores.reshape(count, -1).softmax(0).T.cpu().numpy()
         output.update((tuple(row.prompt), probability)
                       for row, probability in zip(batch, probabilities, strict=True))
-    return np.asarray([output[tuple(row.prompt)] for row in examples]), np.asarray([row.label for row in examples])
+    matrix = np.stack([output[tuple(row.prompt)] for row in examples]) if examples else np.zeros((0, count))
+    return matrix, np.asarray([row.label for row in examples], dtype=int)
+
+
+def predict(model, examples: list[Example], batch_size: int) -> tuple[np.ndarray, np.ndarray]:
+    """Binary ADNI scores: the probability of the positive category."""
+    probabilities, labels = predict_proba(model, examples, batch_size)
+    return probabilities[:, 1], labels

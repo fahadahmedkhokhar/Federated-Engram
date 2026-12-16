@@ -117,12 +117,7 @@ def run(source: Path, alpha: str, features: str, run_name: str, out: Path, round
     directory = run_directory(env, run_name)
     out = out / run_name
     out.mkdir(parents=True, exist_ok=True)
-    checkpoint = directory / "shared.npz"
-    with np.load(checkpoint, allow_pickle=False) as state:
-        spec = MemoryConfig(**json.loads(state["config"].item()))
-        if int(state["round"]) != rounds:
-            raise ValueError("Federation did not finish every requested round")
-    model = QwenEngram(spec, env.device, mixed_precision=True).eval()
+    specs = site_specs(directory / "shared.npz", rounds, len(CLIENTS))
     datasets = source / f"datasets/alpha_{alpha}" / features
     audit = pd.read_parquet(source / "restricted/visit_audit.parquet")
     reduced = pd.read_parquet(source / "datasets" / f"alpha_{alpha}" / "without_cognitive" /
@@ -133,7 +128,24 @@ def run(source: Path, alpha: str, features: str, run_name: str, out: Path, round
     cohort = eligible.join(membership, on="RID", validate="many_to_one")
     if set(cohort.RID) != set(membership.index):
         raise ValueError("Participant audit disagrees with the exported ADNI cohort")
-    validation = {client: load_examples(model, datasets / client / "validation.jsonl") for client in CLIENTS}
+
+    # Each client is scored with its own backbone, private state and the round's shared table.
+    scored, final_scores, all_people = {}, {}, []
+    for slot, client in enumerate(CLIENTS):
+        model = QwenEngram(specs[slot], env.device, mixed_precision=True).eval()
+        validation = load_examples(model, datasets / client / "validation.jsonl")
+        for number in range(1, rounds + 1):
+            load_weights(model, directory / f"round-{number:02d}", slot, number)
+            scored[number, client] = predict(model, validation, 32)
+        examples = load_examples(model, datasets / client / "test.jsonl")
+        shard = cohort.loc[cohort.client.eq(client) & cohort.split.eq("test")]
+        final_scores[client] = predict(model, examples, 32)
+        if not np.array_equal(final_scores[client][1], shard.category.eq("AD").to_numpy()):
+            raise ValueError("Test examples do not match the order of the participant audit")
+        all_people.append(shard.RID.to_numpy())
+        del model
+        torch.cuda.empty_cache()
+
     validation_rows = []
     training_rows = []
     for number in range(1, rounds + 1):
@@ -145,10 +157,10 @@ def run(source: Path, alpha: str, features: str, run_name: str, out: Path, round
             if stats["visits"] != len(shard):
                 raise ValueError("Training input counts disagree with participant audit")
             training_rows.append({"round": number, "client": client, **stats,
+                                  "backbone": specs[slot].model_id,
                                   "participants": shard.RID.nunique(),
                                   "elevated": int(shard.category.eq("AD").sum())})
-            load_weights(model, round_dir, slot, number)
-            by_client[client] = predict(model, validation[client], 32)
+            by_client[client] = scored[number, client]
         pooled = concatenate(by_client)
         threshold = threshold_from_validation(*pooled)
         for client, scores_labels in {**by_client, "pooled": pooled}.items():
@@ -157,15 +169,6 @@ def run(source: Path, alpha: str, features: str, run_name: str, out: Path, round
         pd.DataFrame(training_rows).to_csv(out / "round-training.csv", index=False)
         print(f"{run_name} validation round {number}: {validation_rows[-1]}", flush=True)
 
-    final_scores, all_people = {}, []
-    for slot, client in enumerate(CLIENTS):
-        load_weights(model, directory / f"round-{rounds:02d}", slot, rounds)
-        examples = load_examples(model, datasets / client / "test.jsonl")
-        shard = cohort.loc[cohort.client.eq(client) & cohort.split.eq("test")]
-        final_scores[client] = predict(model, examples, 32)
-        if not np.array_equal(final_scores[client][1], shard.category.eq("AD").to_numpy()):
-            raise ValueError("Test examples do not match the order of the participant audit")
-        all_people.append(shard.RID.to_numpy())
     pooled = concatenate(final_scores)
     result = pd.DataFrame([{"client": client, **metrics(*scores_labels, threshold)}
                            for client, scores_labels in {**final_scores, "pooled": pooled}.items()])
@@ -198,6 +201,19 @@ def ranking_figures(by_client: dict, out: Path) -> None:
     for ax in (roc_ax, pr_ax):
         ax.legend(fontsize=7, loc="lower left")
     save_figure(fig, out, "test-ranking")
+
+
+def site_specs(checkpoint: Path, rounds: int, count: int) -> list[MemoryConfig]:
+    """Per-site backbone configurations recorded by the server (older runs: one shared model)."""
+    with np.load(checkpoint, allow_pickle=False) as state:
+        if int(state["round"]) != rounds:
+            raise ValueError("Federation did not finish every requested round")
+        sites = json.loads(state["sites"].item()) if "sites" in state.files else []
+        default = MemoryConfig(**json.loads(state["config"].item()))
+    specs = [MemoryConfig(**site) for site in sites] or [default] * count
+    if len(specs) < count:
+        raise ValueError("The checkpoint records fewer sites than there are clients")
+    return specs[:count]
 
 
 def load_weights(model, round_dir: Path, slot: int, round_number: int) -> None:

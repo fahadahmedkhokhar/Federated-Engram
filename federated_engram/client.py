@@ -10,7 +10,7 @@ from flwr.client import ClientApp, NumPyClient
 from flwr.client.mod import secaggplus_mod
 
 from .checkpoints import atomic_write, load_private, save_private
-from .config import Environment, MemoryConfig, run_directory
+from .config import Environment, run_directory, site_config
 from .data import load_records
 from .model import QwenEngram
 from .screening import target_loss
@@ -26,7 +26,7 @@ class ScreeningClient(NumPyClient):
         if self.site < 0 or self.role not in {"hospital", "research", "edge"}:
             raise ValueError("Invalid site or client role")
         self.directory = run_directory(self.env, self.config["run-name"])
-        self.spec = MemoryConfig.from_run(self.config)
+        self.spec = site_config(self.config, self.site)
         self.gate = UpdateGate.from_run(self.config)
         self.checkpoint = self.directory / f"site-{self.site}.pt"
 
@@ -34,13 +34,17 @@ class ScreeningClient(NumPyClient):
         shared, = parameters
         if shared.shape != self.spec.shape or not torch.from_numpy(shared).isfinite().all():
             raise ValueError("Invalid broadcast table")
-        adni = self.config.get("dataset-kind", "speech") == "adni"
+        kind = self.config.get("dataset-kind", "speech")
+        if kind not in {"speech", "adni", "nacc"}:
+            raise ValueError("Unknown dataset kind")
+        # Tabular clinical kinds share batching, checkpointing and response scoring.
+        adni = kind in {"adni", "nacc"}
         if self.role == "edge" and not adni:
             shape = (*self.spec.shape[:-1], self.spec.width + 1)
             return [np.zeros(shape, dtype=np.float32)], 1, {}
 
         steps, batch_size = self.config["local-steps"], self.config["batch-size"]
-        mu_role = "edge" if adni and self.site == 2 else self.role
+        mu_role = "center" if kind == "nacc" else "edge" if adni and self.site == 2 else self.role
         rate, mu = self.config["learning-rate"], self.config[f"{mu_role}-mu"]
         if min(steps, batch_size) < 1 or not math.isfinite(rate) or rate <= 0:
             raise ValueError("Invalid local steps, batch size, or learning rate")
@@ -51,10 +55,16 @@ class ScreeningClient(NumPyClient):
             torch.manual_seed(42 + self.site)
         model = QwenEngram(self.spec, self.env.device, mixed_precision=adni)
         if adni:
-            from .adni.training import CLIENTS, completions, load_examples, train_loss
+            from .adni.training import CLIENTS, LABELS, completions, load_examples, train_loss
 
-            records = load_examples(model, self.env.data / CLIENTS[self.site] / "train.jsonl")
-            targets = completions(model)
+            names, labels = CLIENTS, LABELS
+            if kind == "nacc":
+                manifest = json.loads((self.env.data / "clients.json").read_text())
+                names, labels = manifest["clients"], tuple(manifest["labels"])
+            if self.site >= len(names):
+                raise ValueError("More federation nodes than prepared clients")
+            records = load_examples(model, self.env.data / names[self.site] / "train.jsonl", labels)
+            targets = completions(model, labels)
         else:
             records = load_records(self.env.data / f"site-{self.site}" / "train.jsonl")
         if not 1 <= len(records) <= self.gate.max_examples:
@@ -101,7 +111,7 @@ class ScreeningClient(NumPyClient):
         save_private(self.checkpoint, model)
         if adni:
             if seen != len(records):
-                raise ValueError("ADNI round did not process the full client shard")
+                raise ValueError("Round did not process the full client shard")
             round_dir = self.directory / f"round-{config['server-round']:02d}"
             save_private(round_dir / self.checkpoint.name, model)
             with atomic_write(round_dir / f"site-{self.site}-training.json", "w") as stream:

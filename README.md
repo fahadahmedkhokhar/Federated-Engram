@@ -120,3 +120,49 @@ scripts/run_adni_federation.sh reports/adni/prepared reports/adni/federated-repl
 The experiment trains six independent Flower SecAgg+ simulations with five communication rounds each. Every round presents every training visit once to its assigned client. The simulated edge client trains in this experiment. ADNI uses the prepared clinical chat prompt and supervises only the screening category and completion terminator. The frozen backbone uses bfloat16, while the shared and private Engram parameters are trained in float32. The run uses a batch size of 32, learning rate 0.002, and FedProx coefficients 0.01 for hospital and edge and 0.10 for research. SecAgg+ hides individual updates from the simulated server. Differential privacy noise is disabled.
 
 Each round saves an aggregated shared table and the matching private state for all three clients. Round trajectories use validation visits only. One pooled validation threshold per round maximizes balanced accuracy. The final round's threshold is then applied to held-out test visits. Pooled evaluation concatenates predictions from each participant's assigned client model. Test intervals are participant-clustered percentile bootstrap intervals with 1,000 draws. The intervals describe test-cohort sampling uncertainty and do not capture training-seed variability. Reports include CSV tables and publication-format PDF and 300 DPI PNG figures. Keep the dataset, logs, and trained checkpoints in approved local storage.
+
+## NACC multi-disease federation
+
+The NACC workflow extends screening from one disease to five categories: normal cognition, Alzheimer's dementia, Lewy body dementia, FTLD-spectrum dementia (FTLD, PSP, CBD and FTLD with motor neuron disease), and vascular dementia. Categories come from the NACC cognitive status (`NACCUDSD`: 1 normal, 4 dementia) and the primary etiology (`NACCETPR`). MCI, other etiologies and missing etiologies are excluded. The model generates one category name, and evaluation normalizes the teacher-forced likelihood of all five names, as the ADNI workflow does for two.
+
+Each NACC research center (`NACCADC`) is one federated client, so heterogeneity across clients is real rather than simulated. Centers below `--min-participants` (default 100) are pooled into `other_centers`, or dropped if the pool is also smaller. Participants are split 70/15/15 within each center and category stratum, using the category at their earliest eligible visit; every eligible visit keeps its own label. NACC missing codes (-4, 8, 9, 88, 99 and similar) become missing and are left out of the prompt text.
+
+```bash
+python -m federated_engram.nacc --out NACC/prepared
+python -m unittest tests.test_nacc -v
+scripts/run_nacc_federation.sh NACC/prepared reports/nacc/federated nacc-v1
+```
+
+The runner trains one federation per feature set (`full`, `without_cognitive`, `background`, or those passed after the run prefix). It sets the node count and the example bound from `reports/summary.json` and checks the SecAgg+ quantization limit. All centers use the `center-mu` FedProx coefficient. `ROUNDS` and `GPUS_PER_CLIENT` (default 0.5) can be set in the environment.
+
+- `full` adds MMSE, MoCA, CDR sum of boxes and the FAQ total. These measures inform the clinical diagnosis, so results carry incorporation bias.
+- `without_cognitive` keeps demographics, APOE, BMI, vascular history, GDS and the informant NPI-Q. NPI-Q symptoms such as hallucinations and disinhibition are part of LBD and bvFTD criteria, so some circularity remains.
+- `background` keeps only demographics, APOE, BMI and vascular history.
+
+Evaluation reports accuracy, balanced accuracy, macro F1, one-vs-rest AUROC per class and macro AUROC, a dementia-versus-normal AUROC (one minus the normal-cognition probability), the multiclass Brier score, per-center results, participant-clustered bootstrap intervals and an all-normal baseline. Keep `NACC/` in approved storage under the NACC data use agreement, and cite NACC and ADSP-PHC as the data release emails require.
+
+## Heterogeneous backbones and server aggregation
+
+Each site can run a different frozen backbone. The `mixed` profile in `federated_engram/config.py` gives the ADNI hospital Phi-4-mini-instruct (3.8B), the research center Granite-3.3-2B-instruct, and the edge device Qwen3-0.6B. Every revision is pinned, and each insertion layer sits at about 70% of decoder depth. With more sites than profile entries, as in NACC, sites cycle through the profile.
+
+Sites can share one memory table across backbones for three reasons:
+
+- The shared table has the same shape at every site: 4 slots × `rows` × `width`. Each site's private key, value and convolution weights map it into that backbone's hidden size, and they never leave the site.
+- Rows are addressed by hashed word bigrams and trigrams of the decoded text, not by tokenizer pieces. A row therefore denotes the same context for every backbone. Chat-template special tokens end words but never form them, and template wording that differs between models only addresses rows that one backbone uses.
+- Each backbone keeps its own conventions. Answers end with the token that the backbone's chat template uses to close an assistant turn, and Granite's logit scaling is applied in the scoring path.
+
+Word addressing replaces the earlier token-piece addressing for every run. Checkpoints from earlier runs cannot be resumed with this version.
+
+`aggregation` selects how the server applies the securely aggregated row update:
+
+- `fedavg` adds the sample-weighted mean delta, as before.
+- `fedadam` and `fedyogi` (Reddi et al., 2021, *Adaptive Federated Optimization*) treat the mean delta as a pseudo-gradient. They keep per-row first and second moments and step with `server-lr` (default 0.01), `server-beta1`, `server-beta2` and `server-tau`. Only rows that receive an update change, including their moments. Tune `server-lr` on validation.
+
+All three need only the aggregate sum, so SecAgg+ is unchanged.
+
+```bash
+MODEL_PROFILE=mixed AGGREGATION=fedadam scripts/run_adni_federation.sh \
+  reports/adni/prepared reports/adni/mixed-fedadam adni-mixed-fedadam
+```
+
+Use a separate report directory for each aggregation, because the paper script expects one run per alpha and feature set in a directory. The first run needs the Phi-4-mini and Granite checkpoints in the local Hugging Face cache. The runner sets `HF_HUB_OFFLINE=1`. Clients run one at a time on a single GPU, and the hospital's Phi-4-mini dominates the run time.

@@ -1,5 +1,7 @@
 """Flower coordinator for secure slot-wise weighted aggregation."""
 
+from dataclasses import asdict
+
 import numpy as np
 from flwr.common import ndarrays_to_parameters, parameters_to_ndarrays
 from flwr.server import LegacyContext, ServerApp, ServerConfig
@@ -7,15 +9,19 @@ from flwr.server.strategy import FedAvg
 from flwr.server.workflow import DefaultWorkflow, SecAggPlusWorkflow
 
 from .checkpoints import save_shared
-from .config import Environment, MemoryConfig, run_directory
-from .transport import UpdateGate
+from .config import Environment, MemoryConfig, run_directory, site_config
+from .transport import ServerOptimizer, UpdateGate
 
 
 class SlotStrategy(FedAvg):
     def __init__(self, config, spec, gate, checkpoint):
         self.spec, self.gate, self.checkpoint = spec, gate, checkpoint
-        self.adni = config.get("dataset-kind", "speech") == "adni"
+        # Clinical tabular runs keep every round for validation-only model selection.
+        self.adni = config.get("dataset-kind", "speech") in {"adni", "nacc"}
         self.table = np.zeros(spec.shape, dtype=np.float32)
+        self.optimizer = ServerOptimizer.from_run(config, gate, spec.shape)
+        # Record every site's backbone so evaluation can rebuild heterogeneous clients.
+        self.sites = [asdict(site_config(config, site)) for site in range(config["min-available"])]
         minimum = config["min-fit"]
         if minimum < 3 or config["min-available"] < minimum or not 0 < config["fraction-fit"] <= 1:
             raise ValueError("Secure rounds require at least three sampled clients")
@@ -46,11 +52,11 @@ class SlotStrategy(FedAvg):
             return None, {}
         # SecAgg+ gives every FitRes the same decoded aggregate.
         aggregate, = parameters_to_ndarrays(results[0][1].parameters)
-        self.table = self.gate.merge(self.table, aggregate * len(results))
-        save_shared(self.checkpoint, self.spec, self.table, server_round)
+        self.table = self.optimizer.merge(self.table, aggregate * len(results))
+        save_shared(self.checkpoint, self.spec, self.table, server_round, self.sites)
         if self.adni:
             save_shared(self.checkpoint.parent / f"round-{server_round:02d}" / "shared.npz",
-                        self.spec, self.table, server_round)
+                        self.spec, self.table, server_round, self.sites)
         return ndarrays_to_parameters([self.table]), {}
 
 

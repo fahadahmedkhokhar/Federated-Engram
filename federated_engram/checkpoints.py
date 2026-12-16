@@ -25,9 +25,11 @@ def atomic_write(path: Path, mode: str = "wb"):
             temp.unlink(missing_ok=True)
 
 
-def save_shared(path, model_config, rows, round_number):
+def save_shared(path, model_config, rows, round_number, sites=None):
+    """Save the shared table; sites lists each site's backbone configuration when known."""
     with atomic_write(path) as stream:
-        np.savez(stream, rows=rows, config=json.dumps(asdict(model_config)), round=round_number)
+        np.savez(stream, rows=rows, config=json.dumps(asdict(model_config)), round=round_number,
+                 sites=json.dumps(sites or []))
 
 
 def load_private(path, model):
